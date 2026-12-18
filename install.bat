@@ -1,43 +1,45 @@
 @echo off
 setlocal EnableExtensions
 rem ===========================================================================
-rem  ADR change monitor - setup
+rem  ADR monitor - setup
 rem
-rem  Copies adr_change_monitor.py to %DEST%, installs Python 3 for this user if
-rem  it is missing, checks that ADR's database share can be read (that first
-rem  check records the baseline snapshot), and registers a Task Scheduler task
-rem  that keeps the monitor running in the background with no window: it is
-rem  started every 5 minutes (a copy that is already running makes the new one
-rem  exit at once), so it also comes back after a restart or a crash, as soon as
-rem  this user is logged on. It compares ADR's alignment tables every %EVERY%
-rem  seconds, and the other tables every 5 x %EVERY% seconds.
+rem  Copies adr_monitor.py to %DEST%, installs Python 3 for this user if it is
+rem  missing, checks that ADR's database share can be read (that first check
+rem  records the baseline snapshot), and registers a Task Scheduler task that
+rem  keeps the monitor running in the background with no window: it is started
+rem  every 5 minutes (a copy that is already running makes the new one exit at
+rem  once), so it also comes back after a restart or a crash, as soon as this
+rem  user is logged on. It reads ADR's play stamps every %EVERY% seconds, the
+rem  alignments and the slots on air every 4 x %EVERY% s, the rest every 20 x.
 rem
 rem    install.bat              install, or update to the files next to it
 rem    install.bat uninstall    remove the task and stop the monitor (logs stay)
 rem ===========================================================================
 
-set "TASK=ADR Change Monitor"
-set "DEST=C:\ADR_Change_Monitor"
+set "TASK=ADR Monitor"
+set "DEST=C:\ADR_Monitor"
 set "DATA=\\10.0.0.3\adr4\DATA"
-set "EVERY=60"
+set "MEDIA=\\10.0.0.3\radio"
+set "EVERY=15"
 set "PY_VER=3.12.8"
-set "SCRIPT=adr_change_monitor.py"
+set "SCRIPT=adr_monitor.py"
 rem Optional: where to download %SCRIPT% from when it isn't next to this file.
-set "BASE_URL=https://raw.githubusercontent.com/TecnicaRuc/adr-change-monitor/main"
-rem The settings above can also be set from outside, e.g. set ADRCHG_DEST=D:\ADR_Change_Monitor
-if defined ADRCHG_DEST set "DEST=%ADRCHG_DEST%"
-if defined ADRCHG_DATA set "DATA=%ADRCHG_DATA%"
-if defined ADRCHG_EVERY set "EVERY=%ADRCHG_EVERY%"
-set "OUT=%DEST%\adr_changes"
+set "BASE_URL=https://raw.githubusercontent.com/TecnicaRuc/adr-monitor/main"
+rem The settings above can also be set from outside, e.g. set ADRMON_DEST=D:\ADR_Monitor
+if defined ADRMON_DEST set "DEST=%ADRMON_DEST%"
+if defined ADRMON_DATA set "DATA=%ADRMON_DATA%"
+if defined ADRMON_MEDIA set "MEDIA=%ADRMON_MEDIA%"
+if defined ADRMON_EVERY set "EVERY=%ADRMON_EVERY%"
+set "OUT=%DEST%\logs"
 
 set "SRC=%~dp0"
 if /i "%~1"=="uninstall" goto :uninstall
 
-echo ==== ADR change monitor setup ====
+echo ==== ADR monitor setup ====
 echo   install folder : %DEST%
-echo   reads ADR from : %DATA%
-echo   log goes to    : %OUT%\changes.log
-echo   checks ADR     : alignments every %EVERY% s, the rest every 5 x %EVERY% s
+echo   reads ADR from : %DATA%  (MP3s: %MEDIA%)
+echo   logs go to     : %OUT%
+echo   checks ADR     : plays every %EVERY% s, alignments and slots every 4 x, the rest every 20 x
 echo.
 
 rem --- 1. Python ---------------------------------------------------------------
@@ -74,7 +76,7 @@ if not exist "%DEST%\%SCRIPT%" (
   echo Copying %SCRIPT% failed.
   goto :fail
 )
-"%PY%" -c "import json,sys; json.dump({'data': sys.argv[1], 'state': sys.argv[2], 'interval': float(sys.argv[3])}, open(sys.argv[4], 'w'), indent=1)" "%DATA%" "%OUT%" "%EVERY%" "%DEST%\settings.json"
+"%PY%" -c "import json,sys; json.dump({'data': sys.argv[1], 'media': sys.argv[2], 'out': sys.argv[3], 'interval': float(sys.argv[4])}, open(sys.argv[5], 'w'), indent=1)" "%DATA%" "%MEDIA%" "%OUT%" "%EVERY%" "%DEST%\settings.json"
 if errorlevel 1 goto :fail
 echo [ok] Files in %DEST%
 
@@ -102,8 +104,9 @@ echo [ok] Task "%TASK%" created and started
 echo.
 echo Done. The monitor runs in the background, without a window, whenever this
 echo user is logged on, and restarts by itself within 5 minutes after a restart.
-echo   history : %OUT%\history.txt
-echo   details : %OUT%\changes.log
+echo   history : %OUT%\history.txt   (changes, logins, slots on air)
+echo   plays   : %OUT%\plays.txt
+echo   data    : %OUT%\plays, slots, events  (daily CSVs)
 echo   status  : %OUT%\monitor.log
 echo   remove  : "%~f0" uninstall
 goto :end
@@ -180,10 +183,10 @@ exit /b 0
 
 :stop_running
 rem Stops the running copy (its pid is in monitor.pid), only if that pid is pythonw.exe.
-if not exist "%OUT%\monitor.pid" exit /b 0
-set /p RUNPID=<"%OUT%\monitor.pid"
+if not exist "%OUT%\state\monitor.pid" exit /b 0
+set /p RUNPID=<"%OUT%\state\monitor.pid"
 if defined RUNPID taskkill /F /FI "PID eq %RUNPID%" /FI "IMAGENAME eq pythonw.exe" >nul 2>&1
-del "%OUT%\monitor.pid" >nul 2>&1
+del "%OUT%\state\monitor.pid" >nul 2>&1
 exit /b 0
 
 rem ===========================================================================

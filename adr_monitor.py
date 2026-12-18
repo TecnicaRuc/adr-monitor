@@ -1,54 +1,49 @@
 #!/usr/bin/env python3
-"""
-ADR "what changed" monitor — standalone, single file.
+r"""
+ADR monitor: what ADR played, what aired, what changed in it and who did it.
+Standalone, single file (Python 3.8+, standard library only), so it can be copied to any PC
+that can read ADR's DATA share; install.bat next to it sets it up to run in the background,
+without a window, and to come back after a restart. It only READS ADR's files.
 
-Self-contained (Python 3.8+, standard library only), so it can be copied to any PC
-that can read ADR's DATA share. install.bat next to it sets it up to run in the
-background, without a window, and to come back after a restart.
+  1. Plays        -- ADR stamps a file's row with the time it played it (LastDateTime, to
+                     the millisecond) in Jingles.DB and Musica1.DB, keeping only the last
+                     play. Read every 15 s; every new stamp goes to the plays CSV.
+  2. Slots on air -- ADR stamps nothing on replays and ads. For each program (Playlist) and
+                     hourly "Pub das" break on air, the last-access time of its MP3s on
+                     Emissão (\\10.0.0.3\radio = its C:\RADIO) says whether ADR opened them:
+                     played / partly_played / failed / unclear / skipped / not_taken. Replay
+                     and ad files ADR opened also go to the plays CSV (source file_access).
+  3. Changes      -- ADR records no edit times, and its own log (Log.DB) is dead. All 30
+                     tables are checksummed (alignments, playlist, settings every minute, the
+                     rest every 5) and compared with their last snapshot: rows added, removed,
+                     changed, dated by that check. The scheduling tables name the user; for
+                     the others, who was logged in then.
+  4. Logins       -- Historico Utilizadores.DB, ADR's live session log, exact times.
+  5. Failed files -- Ficheiros com Erros.DB, ADR's list of files it couldn't play, own times.
+Each table is read once per cycle, whichever parts use it. Plays, changes and slots each
+fail on their own: a problem in one never stops the others. Utilizador.DB's Password is
+dropped on reading, never stored.
 
-ADR's own per-action event log (`Log.DB`, the "Histórico Global" screen's source) is
-dead — nothing writes to it, so it is always empty. This reconstructs the
-"what changed, and who did it" audit from the data that IS live, entirely by READING
-the Paradox tables (never writing to them):
+READ-ONLY: ADR's tables are opened only with open(path, 'rb') (no BDE, so no .LCK or temp
+files on the share); MP3s are only stat()ed, never opened. Everything is written locally.
 
-  1. State diff   -- checksums the tables' files (alignments every minute, the rest
-                     every 5 minutes); for each that changed,
-                     compares it with its last snapshot, reporting rows ADDED / REMOVED /
-                     CHANGED, dated by that check (ADR records no edit times). The
-                     play-stamp column `LastDateTime` is ignored, so a track merely
-                     airing is not an edit.
-  2. Session feed -- tails `Historico Utilizadores.DB` (a LIVE login-session log:
-                     who, when-in, when-out, which program) for new logins and logouts.
-  3. Attribution  -- the scheduling tables (Alinhamentos, Linha Alinhamento, Playlist)
-                     carry a `Utilizador` column, so their changes name the user
-                     directly. For tables without one (Musica1, Rm, Spots, Jingles, ...)
-                     the report lists who was logged in during the window.
-  4. Failed files -- `Ficheiros com Erros.DB`, ADR's list of files it couldn't play, each
-                     with its own time.
-  5. Slots on air -- for each program and ad break on air, the last-access time of its MP3s
-                     on the playout PC (its RADIO folder): played, couldn't play,
-                     skipped, or didn't air (class Plays).
-All 30 tables in DATA are watched and decoded (STATE_TABLES); Utilizador.DB's Password is dropped
-on reading, never stored.
-
-READ-ONLY guarantee: the data tables are opened only with open(path, 'rb') (a plain
-byte reader — no BDE, so no `.LCK`/temp files are ever created on the share). All
-snapshots and the change log are written to a LOCAL state directory (adr_changes/ next
-to this file by default), never back to the ADR server. Safe to point at the live \\10.0.0.3\adr4.
+Output (<out>, logs\ next to this file by default):
+  For programs (fixed columns, one file per day):
+    plays\YYYY\MM\adr_plays_YYYYMMDD.csv   adr_time, kind, file, artist, title, duration_s,
+                                           seen_at, source (adr_stamp / file_access)
+    slots\YYYY\MM\slots_YYYYMMDD.csv       one row per file of each slot on air
+    events\YYYY\MM\events_YYYYMMDD.csv     changes, logins, failed files, slot verdicts
+  For people: history.txt (everything but the plays, oldest first), plays.txt (the last
+  7 days of plays), monitor.log (start, hourly "alive" per part, errors), changes.log
+  (every changed field). state\: snapshots and what the CSVs are built from.
 
 Usage:
-    python adr_change_monitor.py run          # keep watching (what the scheduled task runs)
-    python adr_change_monitor.py              # one check: report changes since the last one
-    python adr_change_monitor.py --dry-run    # compare everything now, change nothing
-    python adr_change_monitor.py --baseline   # record snapshots without diffing
-    --data DIR, --media DIR, --state DIR, --interval SECONDS override the defaults (DATA_DIR below,
-    adr_changes/, 60), which can also come from settings.json next to this file.
-Exits 1 when ADR's tables can't be read. `run` keeps one copy running (monitor.lock)
-and writes monitor.pid, monitor.log (start, hourly "alive", read errors).
-
-Output in the state folder: history.txt (everything, oldest first: start here),
-changes.log (the full report of each change), events.jsonl (what history.txt is
-built from), and the snapshots.
+    python adr_monitor.py run                  # keep watching (what the scheduled task runs)
+    python adr_monitor.py                      # one check: plays and changes since the last one
+    python adr_monitor.py report 2026-12-18 23 # a day's (or an hour's) plays
+    python adr_monitor.py rebuild              # history.txt and events CSVs from events.jsonl
+    python adr_monitor.py --dry-run            # compare every table now, change nothing
+    --data, --media, --out, --interval override the defaults (also from settings.json).
 """
 import argparse
 import datetime
@@ -63,7 +58,12 @@ import traceback
 # --- Where ADR's live tables are (same share the playout monitor reads) ------- #
 DATA_DIR = r"\\10.0.0.3\adr4\DATA"
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_STATE = os.path.join(HERE, "adr_changes")
+DEFAULT_OUT = os.path.join(HERE, "logs")   # history.txt, plays.txt, the CSVs; state\ inside
+
+
+def out_of(state_dir):
+    """The output folder: the state folder is <out>\\state."""
+    return os.path.dirname(os.path.abspath(state_dir))
 SETTINGS = os.path.join(HERE, "settings.json")
 
 
@@ -85,10 +85,23 @@ def _long(raw):
     return n - 0x80000000 if n & 0x80000000 else None
 
 
+_BYTES = {}   # path -> the file's bytes, for this cycle: each table is read once per cycle
+
+
+def read_bytes(path):
+    """The file's bytes, read once per cycle (watch() clears _BYTES between cycles)."""
+    data = _BYTES.get(path)
+    if data is None:
+        with open(path, 'rb') as f:
+            data = f.read()
+        _BYTES[path] = data
+    return data
+
+
 def parse(path):
     """Return (fields, rows, num_records) for a Paradox .DB file.
     fields: list of [type, size, name]; rows: list of value-lists."""
-    data = open(path, 'rb').read()
+    data = read_bytes(path)
     record_size = struct.unpack_from('<H', data, 0x00)[0]
     header_size = struct.unpack_from('<H', data, 0x02)[0]
     num_records = struct.unpack_from('<I', data, 0x06)[0]
@@ -438,7 +451,7 @@ NAMES = {
 }
 GROUP_OVER = 5                          # more adds/removes than this in one table: one line
 HISTORY_INTRO = """\
-ADR history: logins, logouts and every change to ADR, with who did it, oldest first.
+ADR history: every change to ADR with who did it, logins, and what aired, oldest first.
 ADR doesn't record when an edit was made, so the monitor compares ADR's tables: the
 alignments every {interval:g} seconds, everything else every {slow:g} minutes. An edit's time
 is when the monitor saw it; logins and logouts have ADR's own exact times.
@@ -463,7 +476,8 @@ line each when they're over, from when ADR last opened their MP3s on the playout
   didn't air ...           ADR never took it (manual mode?) and opened none of its files
   unclear ...              its files were only opened from another PC (not the on-air ADR),
                            which would hide ADR opening them just before
-Programs should read slots\\YYYY\\MM\\slots_YYYYMMDD.csv instead of this file.
+Songs and jingles played are in plays.txt. Programs should read the daily CSVs in
+events\\, slots\\ and plays\\ instead of these files.
 """
 
 
@@ -761,8 +775,116 @@ def edit_events(found, candidates):
     return out
 
 
-def event(t, clock, who, text, more=()):
-    return {"t": t.isoformat(), "clock": clock, "who": who or "", "text": text, "more": list(more)}
+def event(t, clock, who, text, more=(), kind="", table="", start=None):
+    e = {"t": t.isoformat(), "clock": clock, "who": who or "", "text": text, "more": list(more)}
+    if kind:
+        e["kind"] = kind
+    if table:
+        e["table"] = table
+    if start is not None:
+        e["from"] = start.isoformat()
+    return e
+
+
+EVENTS_DIR = "events"
+EVENT_COLUMNS = ("time", "window_start", "kind", "table", "who", "who_is_guess", "text", "details")
+
+
+def event_kind(e):
+    """An event's kind; derived from its text for events stored before kinds were."""
+    if e.get("kind"):
+        return e["kind"]
+    t = e["text"]
+    if t.startswith("logged in"):
+        return "login"
+    if t.startswith("logged out"):
+        return "logout"
+    if t.startswith("switched ADR to"):
+        return "mode_switch"
+    if e["who"] == "ADR" and (t.startswith("couldn't play C:") or t.startswith("couldn't play ")
+                              and " times (" in t):
+        return "failed_file"
+    if e["who"] == "ADR" and t.split(" ")[0] in ("played", "unclear", "skipped", "didn't",
+                                                  "couldn't"):
+        return "slot"
+    return "edit"
+
+
+def event_window(e):
+    """When the event's window started (None if its time is exact)."""
+    if e.get("from"):
+        return datetime.datetime.fromisoformat(e["from"])
+    c, t = e["clock"], datetime.datetime.fromisoformat(e["t"])
+    if "-" not in c[-11:]:
+        return None
+    a = c.split("-")[-2][-5:]   # "HH:MM-HH:MM" or "MM-DD HH:MM-HH:MM"
+    try:
+        h, m = (int(x) for x in a.split(":"))
+    except ValueError:
+        return None
+    start = t.replace(hour=h, minute=m, second=0, microsecond=0)
+    return start - datetime.timedelta(days=1) if start > t else start
+
+
+def event_csv_rows(events):
+    """{day: [row]} for the daily events CSVs."""
+    out = {}
+    for e in sorted(events, key=lambda e: e["t"]):
+        t = datetime.datetime.fromisoformat(e["t"])
+        w = event_window(e)
+        who = e["who"]
+        out.setdefault(t.date(), []).append(
+            [t.strftime("%Y-%m-%d %H:%M:%S"), w.strftime("%Y-%m-%d %H:%M:%S") if w else "",
+             event_kind(e), e.get("table", ""), who.rstrip("?"), "yes" if who.endswith("?") else "no",
+             e["text"], " | ".join(x.strip() for x in e["more"])])
+    return out
+
+
+def write_event_csvs(state_dir, events, rewrite=False):
+    import csv
+    for day, rows in event_csv_rows(events).items():
+        folder = os.path.join(out_of(state_dir), EVENTS_DIR, f"{day:%Y}", f"{day:%m}")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"events_{day:%Y%m%d}.csv")
+        new = rewrite or not os.path.exists(path)
+        with open(path, "w" if rewrite else "a", encoding="utf-8-sig" if new else "utf-8",
+                  newline="") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(EVENT_COLUMNS)
+            w.writerows(rows)
+
+
+def store_events(state_dir, events):
+    """Keep new events: events.jsonl (history.txt's source) and the daily events CSVs."""
+    if not events:
+        return
+    os.makedirs(state_dir, exist_ok=True)
+    with open(os.path.join(state_dir, EVENTS), "a", encoding="utf-8") as f:
+        for e in sorted(events, key=lambda e: e["t"]):
+            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+    write_event_csvs(state_dir, events)
+
+
+def load_events(state_dir):
+    events = []
+    with open(os.path.join(state_dir, EVENTS), "r", encoding="utf-8") as f:
+        for ln in f:
+            if ln.strip():
+                events.append(json.loads(ln))
+    return events
+
+
+def rebuild_outputs(state_dir):
+    """history.txt and every events CSV again from events.jsonl (after editing it)."""
+    events = load_events(state_dir)
+    days = {}
+    for e in events:
+        days.setdefault(e["t"][:10], []).append(e)
+    for d, evs in days.items():
+        write_event_csvs(state_dir, evs, rewrite=True)
+    write_history(state_dir)
+    return len(events), len(days)
 
 
 def _clock(start, end):
@@ -803,11 +925,13 @@ def session_events(recs, logins):
         t_in = _dt(rec, "DataEntrada", "HoraEntrada")
         t_out = _dt(rec, "DataSaida", "HoraSaida")
         if t_in and any(rec is r for r in logins):
-            out.append(event(t_in, f"{t_in:%H:%M:%S}", user, f"logged in{' to ' + prog if prog else ''}"))
+            out.append(event(t_in, f"{t_in:%H:%M:%S}", user, f"logged in{' to ' + prog if prog else ''}",
+                             kind="login", table=SESSION_TABLE))
         if t_out and (t_in is None or t_out >= t_in):
             mins = int((t_out - t_in).total_seconds() // 60) if t_in else None
             took = f" (after {mins // 60}h{mins % 60:02d})" if mins is not None else ""
-            out.append(event(t_out, f"{t_out:%H:%M:%S}", user, f"logged out{took}"))
+            out.append(event(t_out, f"{t_out:%H:%M:%S}", user, f"logged out{took}",
+                             kind="logout", table=SESSION_TABLE))
     return out
 
 
@@ -844,7 +968,8 @@ def failed_events(recs):
     out = []
     for g in groups:
         if len(g) < BURST_MIN:
-            out += [event(t, f"{t:%H:%M:%S}", "ADR", f"couldn't play {fich}") for t, fich in g]
+            out += [event(t, f"{t:%H:%M:%S}", "ADR", f"couldn't play {fich}",
+                          kind="failed_file", table=FAILED_FILES) for t, fich in g]
             continue
         first, last = g[0][0], g[-1][0]
         counts = {}
@@ -858,7 +983,7 @@ def failed_events(recs):
                          f"couldn't play {len(g)} times ({len(counts)} different files), "
                          f"{first:%H:%M:%S} to "
                          + (f"{last:%H:%M:%S}" if last.date() == first.date() else f"{last:%Y-%m-%d %H:%M:%S}"),
-                         more))
+                         more, kind="failed_file", table=FAILED_FILES, start=first))
     return out
 
 
@@ -896,8 +1021,9 @@ def update_history(state_dir, found, now, prev_run, dry_run, mtimes=None, starts
     elif found.get(FAILED_FILES):
         new += failed_events(found[FAILED_FILES]["added"])
     for tbl, w, text, more, at in edit_events(found, None):
+        kind = "mode_switch" if text.startswith("switched ADR to") else "edit"
         if at:   # the row says when
-            new.append(event(at, f"{at:%H:%M:%S}", w, text, more))
+            new.append(event(at, f"{at:%H:%M:%S}", w, text, more, kind=kind, table=tbl))
             continue
         saved = mtime_dt(mtimes, tbl) or now
         start = (starts or {}).get(tbl, prev_run)
@@ -905,7 +1031,7 @@ def update_history(state_dir, found, now, prev_run, dry_run, mtimes=None, starts
             start = None
         who_then = maybe(users_during(spans, (start or saved) - EXACT_GAP, saved))
         new.append(event(saved, saved.strftime("%H:%M:%S") if not start else _clock(start, saved),
-                         who_then if w is None else w, text, more))
+                         who_then if w is None else w, text, more, kind=kind, table=tbl, start=start))
 
     if dry_run:
         if new:
@@ -913,14 +1039,11 @@ def update_history(state_dir, found, now, prev_run, dry_run, mtimes=None, starts
         return
 
     os.makedirs(state_dir, exist_ok=True)
-    if new:
-        with open(ev_path, "a", encoding="utf-8") as f:
-            for e in sorted(new, key=lambda e: e["t"]):
-                f.write(json.dumps(e, ensure_ascii=False) + "\n")
+    store_events(state_dir, new)
     st["last_run"] = now.isoformat()
     st.pop("aired_through", None)
     write_json(st_path, st)
-    if new or starting or not os.path.exists(os.path.join(state_dir, HISTORY)):
+    if new or starting or not os.path.exists(os.path.join(out_of(state_dir), HISTORY)):
         write_history(state_dir, st)
 
 
@@ -933,15 +1056,11 @@ def write_json(path, data):
 
 def write_history(state_dir, st=None):
     st = st or load_json(os.path.join(state_dir, HISTORY_STATE)) or {}
-    events = []
-    with open(os.path.join(state_dir, EVENTS), "r", encoding="utf-8") as f:
-        for ln in f:
-            if ln.strip():
-                events.append(json.loads(ln))
+    events = load_events(state_dir)
     started = st.get("started", datetime.datetime.now().isoformat())[:16].replace("T", " ")
     text = render(events, HISTORY_INTRO.format(days=BACKFILL_DAYS, start=started, interval=st.get("interval", INTERVAL),
                                       slow=st.get("interval", INTERVAL) * SLOW_EVERY / 60), [])
-    path = os.path.join(state_dir, HISTORY)
+    path = os.path.join(out_of(state_dir), HISTORY)
     tmp = path + ".tmp"
     # utf-8-sig: Notepad on older Windows then shows the accents right.
     with open(tmp, "w", encoding="utf-8-sig") as f:
@@ -967,7 +1086,7 @@ def write_history(state_dir, st=None):
 # ============================================================================= #
 MEDIA_DIR = r"\\10.0.0.3\radio"            # = C:\RADIO on the playout PC
 PC_NAMES = {"10.0.0.3": "Emissão", "10.0.0.6": "Gestão", "10.0.0.162": "work PC"}
-PLAYS = "plays.json"                        # the slots being watched, last-access times seen
+SLOTS_STATE = "slots.json"                  # the slots being watched, last-access times seen
 SLOT_LEAD = datetime.timedelta(minutes=15)  # start watching a slot this long before it
 SLOT_EARLY = datetime.timedelta(minutes=10)  # an open this long before the slot counts
 SLOT_GRACE = datetime.timedelta(minutes=20)  # after its expected end: then the verdict
@@ -1059,16 +1178,17 @@ def _nearest(day_secs, around):
                key=lambda t: abs(t - around))
 
 
-class Plays:
+class Slots:
     def __init__(self, state_dir, media_dir=MEDIA_DIR):
         self.state_dir = state_dir
         self.media_dir = media_dir
         self.server = "\\\\" + media_dir.lstrip("\\").split("\\")[0]
-        self.path = os.path.join(state_dir, PLAYS)
+        self.path = os.path.join(state_dir, SLOTS_STATE)
         self.st = load_json(self.path) or {}
         self.st.setdefault("slots", {})
         self.st.setdefault("files", {})
         self.index, self.index_at, self.index_miss_at = None, 0.0, 0.0
+        self.aired = []   # replay/ad files seen opened by the on-air ADR: rows for the plays CSV
 
     # --- what is on air ------------------------------------------------------ #
     def _schedule(self, now):
@@ -1084,6 +1204,9 @@ class Plays:
             name = _g(rec, "Nome Alinhamento") or _g(a, "Nome")
             files = list(dict.fromkeys(_g(r, "Nome ficheiro") for r in lines.get(aid, [])
                                        if _g(r, "Nome ficheiro")))
+            meta = {_g(r, "Nome ficheiro"): [_g(r, "Interprete"), _g(r, "Tema"),
+                                             r.get("Tempo Ms") if isinstance(r.get("Tempo Ms"), int) else None]
+                    for r in lines.get(aid, []) if _g(r, "Nome ficheiro")}
             if not name or not files:
                 continue
             length = a.get("TempoMS") if isinstance(a.get("TempoMS"), int) else 0
@@ -1106,7 +1229,7 @@ class Plays:
             key = f"{aid}@{at:%Y-%m-%dT%H:%M}"
             out[key] = {"aid": aid, "row": _g(rec, "ID"), "name": name, "at": at.isoformat(),
                         "len": min(length, SLOT_MAX_LEN.total_seconds() * 1000), "pub": pub,
-                        "files": files, "hora": _g(rec, "Hora")}
+                        "files": files, "meta": meta, "hora": _g(rec, "Hora")}
         return out, {_g(r, "ID"): r for r in pl.values()}
 
     @staticmethod
@@ -1154,6 +1277,7 @@ class Plays:
                 slots[key] = s
             elif not old.get("taken"):
                 old["files"] = s["files"]   # ad breaks get rebuilt before they air
+                old["meta"] = s["meta"]
                 old["len"] = s["len"]
         # Taken: a program's Playlist row goes; an ad break's Hora becomes the take time.
         for key, s in slots.items():
@@ -1185,7 +1309,7 @@ class Plays:
             prev = files.get(n, {}).get("atime")
             files[n] = {"atime": a, "seen": now.isoformat()}
             if prev is None or a > prev + 0.5:
-                changed[n] = datetime.datetime.fromtimestamp(a).replace(microsecond=0)
+                changed[n] = datetime.datetime.fromtimestamp(a)
         net = network_opens(self.server) if changed else None
         for n, t in changed.items():
             mine = [s for s in active if n in s["files"]
@@ -1195,6 +1319,7 @@ class Plays:
             s = max(mine, key=lambda s: s["at"])
             if n not in s["opens"]:
                 s["opens"][n] = t.isoformat()
+                s.setdefault("opens_seen", {})[n] = now.isoformat()
                 if net and n.lower() in net:   # someone on another PC: not the on-air ADR
                     s["net"][n] = [t.isoformat(), net[n.lower()], network_clients(self.server)]
         # Verdicts.
@@ -1208,8 +1333,10 @@ class Plays:
                 if not all_open and failed_rows is None:
                     failed_rows = self._failed_rows()
                 ev, verdict, rows = self._verdict(s, main, failed_rows or [])
+                ev["kind"] = "slot"
                 write_slot_rows(self.state_dir, rows, verdict, s, now)
                 events.append(ev)
+                self.aired += self._aired(s, rows, now)
                 s["done"] = now.isoformat()
         # Forget slots a day after they're done; files nobody watches.
         cut = (now - datetime.timedelta(days=1)).isoformat()
@@ -1220,6 +1347,23 @@ class Plays:
             del files[n]
         write_json(self.path, self.st)
         return events
+
+    def _aired(self, s, rows, now):
+        """Plays-CSV rows (kind rm/spot) for the slot's replay and ad files that the on-air
+        ADR opened; ADR stamps no play time on those, so this is their only record."""
+        out = []
+        for r in rows:
+            if r["status"] != "opened":
+                continue
+            top = {_media_rel(p, self.media_dir).split("\\")[0].lower() for p in self._paths(r["file"])}
+            kind = "spot" if "spots" in top else "rm" if top & {"auto_e_replays", "rms"} else None
+            if not kind:
+                continue
+            art, tit, ms = (s.get("meta") or {}).get(r["file"]) or ["", "", None]
+            seen = (s.get("opens_seen") or {}).get(r["file"])
+            out.append((r["opened_at"], kind, r["file"], art, tit, round(ms / 1000, 1) if ms else "",
+                        datetime.datetime.fromisoformat(seen) if seen else now, "file_access"))
+        return out
 
     def _failed_rows(self):
         return list((load_state(self.state_dir, FAILED_FILES) or {}).get("rows", {}).values())
@@ -1318,7 +1462,7 @@ def write_slot_rows(state_dir, rows, verdict, s, decided):
     import csv
     at = datetime.datetime.fromisoformat(s["at"])
     taken = datetime.datetime.fromisoformat(s["taken"]) if s.get("taken") else None
-    folder = os.path.join(state_dir, SLOTS_DIR, f"{at:%Y}", f"{at:%m}")
+    folder = os.path.join(out_of(state_dir), SLOTS_DIR, f"{at:%Y}", f"{at:%m}")
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, f"slots_{at:%Y%m%d}.csv")
     new = not os.path.exists(path)
@@ -1331,6 +1475,154 @@ def write_slot_rows(state_dir, rows, verdict, s, decided):
                         verdict, _ts(taken), "" if not taken else ("no" if s.get("taken_approx") else "yes"),
                         r["file"], "yes" if r["main"] else "no", r["status"], _ts(r["opened_at"]),
                         r["network_user"], r["network_pcs"], _ts(r["failed_at"]), _ts(decided)])
+
+# ============================================================================= #
+# Plays (was adr_play_monitor): every time ADR plays a jingle or a song it stamps that
+# file's row with the time, to the millisecond (LastDateTime in Jingles.DB, Musica1.DB).
+# Only the last play of each file is kept, so these tables are read every cycle (15 s)
+# and every new stamp goes to a daily CSV. Rm.DB and Spots.DB have the column but ADR
+# never stamps it; they're checked every 5 minutes in case that changes. Replays and ads
+# come from the slots instead (their files' last-access times, source "file_access").
+# Gaps: a file played twice within one cycle is logged once (its later play).
+# ============================================================================= #
+PLAY_TABLES = {"Jingles.DB": "jingle", "Musica1.DB": "music"}   # every cycle
+PLAY_SLOW = {"Rm.DB": "rm", "Spots.DB": "spot"}                 # never stamped so far
+PLAY_COLUMNS = ("adr_time", "kind", "file", "artist", "title", "duration_s", "seen_at", "source")
+PLAYS_DIR = "plays"
+PLAY_STATE = "play_state.json"   # last stamp seen per row: a restart neither repeats nor loses
+PLAYS_TXT = "plays.txt"
+PLAYS_TXT_DAYS = 7
+FIRST_RUN_BACK = datetime.timedelta(hours=24)   # no play state yet: keep stamps this recent
+
+
+def paradox_ts(hexval):
+    """Paradox TIMESTAMP (8 bytes as hex) -> datetime, or None."""
+    if not hexval or len(hexval) != 16:
+        return None
+    b = bytearray(bytes.fromhex(hexval))
+    b[0] ^= 0x80
+    ms = struct.unpack(">d", bytes(b))[0]
+    try:
+        return datetime.datetime(1, 1, 1) + datetime.timedelta(milliseconds=ms) - datetime.timedelta(days=1)
+    except (OverflowError, ValueError):
+        return None
+
+
+def plays_file(out, day):
+    return os.path.join(out, PLAYS_DIR, f"{day:%Y}", f"{day:%m}", f"adr_plays_{day:%Y%m%d}.csv")
+
+
+def append_plays(out, plays):
+    """plays: [(adr_time, kind, file, artist, title, duration_s, seen_at, source)] -> the
+    daily CSVs (the day of adr_time). UTF-8 with BOM, so Excel shows the accents."""
+    import csv
+    by_day = {}
+    for p in sorted(plays, key=lambda p: p[0]):
+        by_day.setdefault(p[0].date(), []).append(p)
+    for day, ps in by_day.items():
+        path = plays_file(out, day)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        new = not os.path.exists(path)
+        with open(path, "a", newline="", encoding="utf-8-sig" if new else "utf-8") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(PLAY_COLUMNS)
+            for t, kind, fich, art, tit, dur, seen, source in ps:
+                w.writerow([t.isoformat(sep=" ", timespec="milliseconds"), kind, fich, art, tit, dur,
+                            seen.isoformat(sep=" ", timespec="seconds"), source])
+
+
+def write_plays_txt(out, today=None):
+    """plays.txt: the last PLAYS_TXT_DAYS days of plays, for people (from the CSVs)."""
+    import csv
+    today = today or datetime.date.today()
+    lines = [f"ADR plays, the last {PLAYS_TXT_DAYS} days, oldest first. ADR's own clock (Emissão).",
+             "Songs and jingles: ADR's own play stamp. Replays and ads [file opened]: when ADR",
+             "opened the file on Emissão (it stamps no play time on those).",
+             f"Everything, every day: {PLAYS_DIR}\\YYYY\\MM\\adr_plays_YYYYMMDD.csv"]
+    for i in range(PLAYS_TXT_DAYS - 1, -1, -1):
+        day = today - datetime.timedelta(days=i)
+        path = plays_file(out, day)
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            rows = sorted(csv.DictReader(f), key=lambda r: r["adr_time"])
+        lines.append(f"\n---- {day:%A} {day} ({len(rows)} plays) " + "-" * 40)
+        for r in rows:
+            dur = r.get("duration_s") or ""
+            try:
+                dur = f"{int(float(dur)) // 60}:{int(float(dur)) % 60:02d}" if dur else ""
+            except ValueError:
+                pass
+            mark = "  [file opened]" if r.get("source") == "file_access" else ""
+            lines.append(f"{r['adr_time'][11:19]}  {r['kind']:6} {dur:>6}  {r['file']}{mark}")
+    path = os.path.join(out, PLAYS_TXT)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8-sig") as f:
+        f.write("\n".join(lines) + "\n")
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        pass   # open in a program that locks it: written again after the next play
+
+
+class PlayLog:
+    def __init__(self, state_dir, data_dir):
+        self.state_dir, self.data_dir, self.out = state_dir, data_dir, out_of(state_dir)
+        self.path = os.path.join(state_dir, PLAY_STATE)
+        raw = load_json(self.path)
+        self.state = {tbl: {int(k): datetime.datetime.fromisoformat(v) for k, v in d.items()}
+                      for tbl, d in (raw or {}).items()}
+        self.total = 0
+
+    def _stamps(self, tbl):
+        """{row id: (stamp, file, artist, title, duration_s)} for rows with a real stamp."""
+        fields, rows, _ = parse(os.path.join(self.data_dir, tbl))
+        names = [f[2] for f in fields]
+        i_id, i_file, i_ts = names.index("Id"), names.index("Nome ficheiro"), names.index("LastDateTime")
+        i_art, i_tit = names.index("Interprete"), names.index("Tema")
+        i_ms = names.index("Tempo MS") if "Tempo MS" in names else None
+        out = {}
+        for r in rows:
+            t = paradox_ts(r[i_ts])
+            if t is None or t.year < 2000:
+                continue
+            ms = r[i_ms] if i_ms is not None and isinstance(r[i_ms], int) else None
+            out[r[i_id]] = (t, r[i_file], r[i_art], r[i_tit], round(ms / 1000, 1) if ms else "")
+        return out
+
+    def tick(self, tables):
+        """Read `tables` ({table: kind}), log new stamps. Each table on its own: one that
+        can't be read this time is just tried again next cycle. Returns {table: error}."""
+        now = datetime.datetime.now().replace(microsecond=0)
+        plays, errors = [], {}
+        for tbl, kind in tables.items():
+            try:
+                stamps = self._stamps(tbl)
+            except Exception as ex:
+                errors[tbl] = f"{type(ex).__name__}: {ex}"
+                continue
+            fresh = tbl not in self.state   # no stamps seen yet for this table
+            old = self.state.setdefault(tbl, {})
+            for rid, (t, fich, art, tit, dur) in stamps.items():
+                prev = old.get(rid)
+                if prev is not None and t <= prev:
+                    continue
+                old[rid] = t
+                if fresh and t < now - FIRST_RUN_BACK:
+                    continue   # an old last-play, not something we just saw happen
+                plays.append((t, kind, fich, art, tit, dur, now, "adr_stamp"))
+        if len(errors) < len(tables):
+            self.add(plays)
+            write_json(self.path, {tbl: {str(k): v.isoformat() for k, v in d.items()}
+                                   for tbl, d in self.state.items()})
+        return errors
+
+    def add(self, plays):
+        if plays:
+            append_plays(self.out, plays)
+            self.total += len(plays)
+            write_plays_txt(self.out)
 
 
 _UNSET = object()
@@ -1403,11 +1695,15 @@ def table_sums(data_dir, tables=ALL_TABLES):
     out = {}
     for tbl in tables:
         try:
-            with open(os.path.join(data_dir, tbl), "rb") as f:
+            path = os.path.join(data_dir, tbl)
+            if tbl == FAILED_FILES:
                 # The failed-files list (4.5 MB) only grows: its header (row count) says
                 # when; the whole file is read only then.
-                data = f.read(2048) if tbl == FAILED_FILES else f.read()
-                out[tbl] = hashlib.sha1(data).hexdigest()
+                with open(path, "rb") as f:
+                    data = f.read(2048)
+            else:
+                data = read_bytes(path)
+            out[tbl] = hashlib.sha1(data).hexdigest()
         except OSError:
             pass
     return out
@@ -1461,7 +1757,7 @@ def mlog(state_dir, msg):
     if sys.stdout:   # None under pythonw
         print(line, flush=True)
     os.makedirs(state_dir, exist_ok=True)
-    with open(os.path.join(state_dir, "monitor.log"), "a", encoding="utf-8") as f:
+    with open(os.path.join(out_of(state_dir), "monitor.log"), "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
 
@@ -1485,13 +1781,39 @@ def single_instance(state_dir):
 
 
 def add_events(state_dir, events):
-    with open(os.path.join(state_dir, EVENTS), "a", encoding="utf-8") as f:
-        for e in sorted(events, key=lambda e: e["t"]):
-            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+    store_events(state_dir, events)
     write_history(state_dir)
 
 
-def watch(data_dir, state_dir, interval, media_dir=MEDIA_DIR):
+CYCLE = 15           # seconds: the play stamps (Jingles, Musica1)
+CHANGE_EVERY = 4     # cycles: alignments, playlist, settings, slots on air (60 s)
+# SLOW_EVERY (5) change checks: everything else, and Rm/Spots stamps (5 min)
+
+
+class Part:
+    """One part of the monitor (plays, changes, slots): its failures are its own."""
+
+    def __init__(self, state_dir, name):
+        self.state_dir, self.name, self.errors, self.last_ok = state_dir, name, 0, None
+
+    def ok(self):
+        if self.errors:
+            mlog(self.state_dir, f"{self.name}: working again after {self.errors} failed check(s)")
+        self.errors, self.last_ok = 0, datetime.datetime.now().replace(microsecond=0)
+
+    def failed(self, what):
+        self.errors += 1
+        if self.errors in (1, 10) or self.errors % 240 == 0:
+            mlog(self.state_dir, f"{self.name}: check failed ({self.errors} in a row): {what}")
+
+    def status(self):
+        if self.errors:
+            return f"{self.name} FAILING ({self.errors} in a row)"
+        return f"{self.name} ok" + (f" {self.last_ok:%H:%M:%S}" if self.last_ok else "")
+
+
+def watch(data_dir, state_dir, cycle, media_dir=MEDIA_DIR):
+    os.makedirs(state_dir, exist_ok=True)
     lock = single_instance(state_dir)
     if lock is None:
         if sys.stdout:
@@ -1501,56 +1823,73 @@ def watch(data_dir, state_dir, interval, media_dir=MEDIA_DIR):
         f.write(str(os.getpid()))
     st_path = os.path.join(state_dir, HISTORY_STATE)
     prev = previous_run_time(state_dir)
-    mlog(state_dir, f"started (pid {os.getpid()}): checking {data_dir}: alignments every "
-                    f"{interval:g}s, the rest every {interval * SLOW_EVERY:g}s"
-                    + (f", last check {prev:%Y-%m-%d %H:%M:%S}" if prev else ""))
+    mlog(state_dir, f"started (pid {os.getpid()}): reading {data_dir}: play stamps every {cycle:g}s, "
+                    f"alignments and slots every {cycle * CHANGE_EVERY:g}s, the rest every "
+                    f"{cycle * CHANGE_EVERY * SLOW_EVERY:g}s"
+                    + (f"; last change check {prev:%Y-%m-%d %H:%M:%S}" if prev else ""))
     if os.path.exists(os.path.join(state_dir, EVENTS)):
         try:   # so an update's new layout shows without waiting for a change
             write_history(state_dir)
         except (OSError, ValueError) as ex:
             mlog(state_dir, f"could not rebuild history.txt: {ex}")
-    errors, last_beat, n = 0, time.monotonic(), 0
-    plays, play_errors = Plays(state_dir, media_dir), 0
+    playlog = PlayLog(state_dir, data_dir)
+    slots = Slots(state_dir, media_dir)
+    p_plays, p_changes, p_slots = (Part(state_dir, n) for n in ("plays", "changes", "slots"))
+    try:
+        write_plays_txt(out_of(state_dir))
+    except (OSError, ValueError) as ex:
+        mlog(state_dir, f"could not write plays.txt: {ex}")
     st = load_json(st_path) or {}
-    if st.get("interval") != interval:   # shown in history.txt's intro
-        st["interval"] = interval
+    if st.get("interval") != cycle * CHANGE_EVERY:   # shown in history.txt's intro
+        st["interval"] = cycle * CHANGE_EVERY
         write_json(st_path, st)
+    last_beat, n = time.monotonic(), 0
     while True:
+        began = time.monotonic()
+        _BYTES.clear()   # this cycle reads each table once, whichever parts use it
         now = datetime.datetime.now().replace(microsecond=0)
+        changes_now = n % CHANGE_EVERY == 0
+        slow_now = n % (CHANGE_EVERY * SLOW_EVERY) == 0
+        # Plays first, on their own: nothing else can stop them.
         try:
-            poll(data_dir, state_dir, prev, tables=ALL_TABLES if n % SLOW_EVERY == 0 else FAST_TABLES)
-            prev = now
-            st = load_json(st_path) or {}
-            st["last_poll"] = now.isoformat()
-            write_json(st_path, st)
-            if errors:
-                mlog(state_dir, f"reading works again after {errors} failed check(s)")
-            errors = 0
-        except Exception as ex:   # share hiccup, file mid-write: try again next check
-            errors += 1
-            if errors in (1, 10) or errors % 360 == 0:
-                mlog(state_dir, f"check failed ({errors} in a row): {type(ex).__name__}: {ex}")
-        try:   # the slots on air: were their files opened?
-            evs = plays.tick()
-            if evs:
-                add_events(state_dir, evs)
-            if play_errors:
-                mlog(state_dir, f"reading {media_dir} works again after {play_errors} failed check(s)")
-            play_errors = 0
+            errs = playlog.tick(dict(PLAY_TABLES, **(PLAY_SLOW if slow_now else {})))
+            if errs:
+                p_plays.failed("; ".join(f"{t}: {e}" for t, e in errs.items()))
+            else:
+                p_plays.ok()
         except Exception as ex:
-            play_errors += 1
-            if play_errors in (1, 10) or play_errors % 360 == 0:
-                mlog(state_dir, f"slot check failed ({play_errors} in a row): {type(ex).__name__}: {ex}")
+            p_plays.failed(f"{type(ex).__name__}: {ex}")
+        if changes_now:
+            try:
+                poll(data_dir, state_dir, prev, tables=ALL_TABLES if slow_now else FAST_TABLES)
+                prev = now
+                st = load_json(st_path) or {}
+                st["last_poll"] = now.isoformat()
+                write_json(st_path, st)
+                p_changes.ok()
+            except Exception as ex:   # share hiccup, file mid-write: try again next check
+                p_changes.failed(f"{type(ex).__name__}: {ex}")
+            try:   # the slots on air: were their files opened?
+                evs = slots.tick()
+                if evs:
+                    add_events(state_dir, evs)
+                if slots.aired:
+                    aired, slots.aired = slots.aired, []
+                    playlog.add(aired)
+                p_slots.ok()
+            except Exception as ex:
+                p_slots.failed(f"{type(ex).__name__}: {ex}")
         if time.monotonic() - last_beat >= 3600:
-            mlog(state_dir, "alive")
+            mlog(state_dir, f"alive: {playlog.total} play(s) logged since start; "
+                            + ", ".join(p.status() for p in (p_plays, p_changes, p_slots)))
             last_beat = time.monotonic()
         n += 1
-        time.sleep(interval)
+        time.sleep(max(1.0, cycle - (time.monotonic() - began)))
 
 
 def append_log(state_dir, text):
     os.makedirs(state_dir, exist_ok=True)
-    with open(os.path.join(state_dir, "changes.log"), "a", encoding="utf-8") as f:
+    with open(os.path.join(out_of(state_dir), "changes.log"), "a", encoding="utf-8") as f:
         f.write(text + "\n\n")
 
 
@@ -1564,54 +1903,96 @@ def load_settings():
         return {}
 
 
+def cmd_report(out, day, hour=None):
+    """One day (or hour) of plays at a glance."""
+    import csv
+    path = plays_file(out, day)
+    if not os.path.exists(path):
+        raise SystemExit(f"No plays logged for {day}: {path}")
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    hours = [hour] if hour is not None else sorted({int(r["adr_time"][11:13]) for r in rows})
+    for h in hours:
+        hr = [r for r in rows if int(r["adr_time"][11:13]) == h]
+        music = [r for r in hr if r["kind"] == "music"]
+        print(f"== {day} {h:02d}h: {len(hr)} plays, {len(music)} from the music library")
+        for r in sorted(hr, key=lambda r: r["adr_time"]):
+            print(f"   {r['adr_time'][11:23]}  {r['kind']:6} {r['file']}")
+        # songs from the library after the hour's opening minutes = the playlist was on air
+        late = [r for r in music if r["adr_time"][14:16] >= "05"]
+        if len(late) >= 3:
+            print(f"   -> {len(late)} library songs after :05: the auto-play playlist filled this hour")
+
+
 def main():
     settings = load_settings()
     data_dir = settings.get("data") or DATA_DIR
-    state_dir = settings.get("state") or DEFAULT_STATE
+    out_dir = settings.get("out") or DEFAULT_OUT
     media_dir = settings.get("media") or MEDIA_DIR
-    ap = argparse.ArgumentParser(description="Read-only 'what changed' monitor for ADR tables.")
-    ap.add_argument("command", nargs="?", choices=["run"],
-                    help="run: keep watching (what the scheduled task does); "
-                         "without it: one check, then exit")
+    ap = argparse.ArgumentParser(description="Read-only monitor for ADR: plays, slots on air, "
+                                             "changes and logins.")
+    ap.add_argument("command", nargs="?", choices=["run", "report", "rebuild"],
+                    help="run: keep watching (what the scheduled task does); report DATE [HOUR]: "
+                         "a day's plays; rebuild: history.txt and the events CSVs again from "
+                         "events.jsonl; without a command: one check, then exit")
+    ap.add_argument("args", nargs="*", help="for report: DATE (YYYY-MM-DD) [HOUR]")
     ap.add_argument("--data", default=data_dir, help=f"ADR DATA dir (default: {data_dir})")
     ap.add_argument("--media", default=media_dir,
-                    help=f"ADR's MP3 folders, C:\\RADIO on the playout PC (default: {media_dir})")
-    ap.add_argument("--state", default=state_dir, help=f"local snapshot dir (default: {state_dir})")
-    ap.add_argument("--interval", type=float, default=float(settings.get("interval") or INTERVAL),
-                    help=f"seconds between checks with run (default: {INTERVAL})")
+                    help=f"ADR's MP3 folders, C:\\RADIO on Emissão (default: {media_dir})")
+    ap.add_argument("--out", default=out_dir, help=f"output folder (default: {out_dir})")
+    ap.add_argument("--interval", type=float, default=float(settings.get("interval") or CYCLE),
+                    help=f"seconds between play-stamp reads with run (default: {CYCLE}; "
+                         f"alignments every {CHANGE_EVERY}x, the rest every {CHANGE_EVERY * SLOW_EVERY}x)")
     ap.add_argument("--once", action="store_true", help="one check, then exit (the default)")
     ap.add_argument("--baseline", action="store_true", help="record a snapshot without diffing")
     ap.add_argument("--dry-run", action="store_true",
                     help="compare every table with its snapshot, report, change nothing")
     args = ap.parse_args()
+    state_dir = os.path.join(args.out, "state")
 
     try:  # so Portuguese names (Gestão, Produção) render on a cp1252 console
         sys.stdout.reconfigure(encoding="utf-8")
     except (AttributeError, ValueError):
         pass
 
+    if args.command == "report":
+        if not args.args:
+            raise SystemExit("report needs a date: report 2026-12-18 [HOUR]")
+        cmd_report(args.out, datetime.date.fromisoformat(args.args[0]),
+                   int(args.args[1]) if len(args.args) > 1 else None)
+        return
+    if args.command == "rebuild":
+        n, days = rebuild_outputs(state_dir)
+        write_plays_txt(args.out)
+        print(f"history.txt, plays.txt and {days} days of events CSVs rebuilt from {n} events")
+        return
     try:
         if args.command == "run" and not (args.once or args.baseline or args.dry_run):
-            watch(args.data, args.state, args.interval, args.media)
+            watch(args.data, state_dir, args.interval, args.media)
             return
         if args.baseline or args.dry_run:
-            ok, _ = run(args.data, args.state, args.baseline, args.dry_run)
+            ok, _ = run(args.data, state_dir, args.baseline, args.dry_run)
             if args.baseline and ok:
-                write_json(os.path.join(args.state, SEEN), table_sums(args.data))
+                write_json(os.path.join(state_dir, SEEN), table_sums(args.data))
         else:
             ok = True
+            os.makedirs(state_dir, exist_ok=True)
+            errs = PlayLog(state_dir, args.data).tick(dict(PLAY_TABLES, **PLAY_SLOW))
+            for t, e in errs.items():
+                print(f"ERROR reading {t}: {e}")
+                ok = False
             try:
-                poll(args.data, args.state, previous_run_time(args.state))
+                poll(args.data, state_dir, previous_run_time(state_dir))
             except OSError as ex:
                 print(f"ERROR: {ex}")
                 ok = False
     except Exception:
         # Under the scheduled task there's no console: leave the error in changes.log.
         now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        text = f"===== ADR change report  {now} =====\nCRASH:\n{traceback.format_exc()}"
+        text = f"===== ADR monitor report  {now} =====\nCRASH:\n{traceback.format_exc()}"
         print(text)
         try:
-            append_log(args.state, text)
+            append_log(state_dir, text)
         except OSError:
             pass
         sys.exit(1)
