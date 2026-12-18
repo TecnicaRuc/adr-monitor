@@ -754,16 +754,20 @@ def edit_events(found, candidates):
         if not f or tbl in ("Alinhamentos.DB", "Linha Alinhamento.DB", "Playlist.DB", FAILED_FILES):
             continue
         name = NAMES.get(tbl, tbl)
+        # Auto.DB is ADR's own auto-play queue: it drops each song as it plays it and
+        # refills the queue (about 9 at a time, mostly at the top of the hour). Checked
+        # 12-18 Dec 2026: 434 of 454 single removals were songs it had just played.
+        who = "ADR" if tbl == "Auto.DB" else candidates
         src[0] = tbl
         for action, recs in (("added", f["added"]), ("removed", f["removed"])):
             if len(recs) > GROUP_OVER:
                 more = [item_text(tbl, r) for r in recs[:MAX_ITEMS]]
                 if len(recs) > MAX_ITEMS:
                     more.append(f"+{len(recs) - MAX_ITEMS} more")
-                add((candidates, f"{name}: {action} {len(recs)} entries", more))
+                add((who, f"{name}: {action} {len(recs)} entries", more))
             else:
                 for rec in recs:
-                    add((candidates, f"{name}: {action} {item_text(tbl, rec)}", []))
+                    add((who, f"{name}: {action} {item_text(tbl, rec)}", []))
         for old, new, d in f["changed"]:
             if tbl == "Config.DB" and any(c == "Automatico" for c, _, _ in d):
                 auto = new.get("Automatico")
@@ -771,7 +775,7 @@ def edit_events(found, candidates):
                 d = [x for x in d if x[0] != "Automatico"]
                 if not d:
                     continue
-            add((candidates, f"{name}: changed {item_text(tbl, new)}: {field_changes(d)}", []))
+            add((who, f"{name}: changed {item_text(tbl, new)}: {field_changes(d)}", []))
     return out
 
 
