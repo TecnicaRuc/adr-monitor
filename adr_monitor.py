@@ -50,6 +50,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 import time
@@ -415,6 +416,11 @@ FAST_TABLES = ("Alinhamentos.DB", "Linha Alinhamento.DB", "Playlist.DB",   # ~65
                "Config.DB")   # 4 KB: holds the automatic/manual mode switch
 SLOW_EVERY = 5                         # the other tables (~3.2 MB): every 5th check
 EXACT_GAP = datetime.timedelta(seconds=90)   # checks further apart: give a window instead
+# A login a little after an edit still counts: the login time comes from the Gestão PC's
+# clock and the edit's from the file's save time (17 Dec 2026 18:44: same second).
+LOGIN_SLACK = datetime.timedelta(seconds=60)
+EMISSAO = "Emissão"   # manual/automatic is switched at the on-air ADR, where nobody logs in
+GUESS_RECHECK = datetime.timedelta(days=7)   # on a new login/logout, guessed names this recent
 BACKFILL_DAYS = 90                     # new history: logins this far back
 OPEN_SESSION_MAX = datetime.timedelta(hours=24)
 MAX_ITEMS = 8                          # items listed under an alignment
@@ -461,8 +467,12 @@ How to read it:
   14:15-14:20         it happened in this window (library, spots, settings: checked every
                       {slow:g} minutes; or the monitor wasn't running)
   Joana               ADR recorded who did it
-  Joana?              ADR didn't record who did it; Joana was the one logged in then
-  (nobody logged in)  ADR itself, or someone not logged in to Gestão
+  Joana?              ADR didn't record who did it; Joana was logged in to Gestão then
+  (nobody logged in)  ADR didn't record who, and nobody was logged in to Gestão
+  ADR                 ADR did it itself (its auto-play queue, taking a scheduled slot, ...)
+  Server              also ADR itself: its hourly rebuild of the "Pub das" ad breaks
+  Emissão             someone at the on-air ADR in the studio, where nobody logs in
+                      (switching between manual and automatic)
 Logins and logouts go back {days} days, from ADR's own session history.
 Edits are tracked from {start}, when this file was started.
 
@@ -653,6 +663,61 @@ def item_text(tbl, rec):
     return f'"{label}"' if label else f"row {_g(rec, next(iter(rec), ''))}".strip()
 
 
+def playlist_due(rec):
+    """A Playlist row's date and time (Data dd/mm/yyyy, Hora HH:MM:SS), or None."""
+    try:
+        return datetime.datetime.strptime(f"{_g(rec, 'Data')} {_g(rec, 'Hora')}",
+                                          "%d/%m/%Y %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def is_guess(who):
+    """A name the monitor guessed from who was logged in (ADR didn't record it)."""
+    return who == "(nobody logged in)" or who.endswith("?")
+
+
+_DUE = re.compile(r'^Playlist: removed .*\((\d\d/\d\d/\d{4} \d\d:\d\d:\d\d)\)$')
+
+
+def guess_who(e, spans):
+    """The name for a stored event whose name was guessed, by today's rules and sessions."""
+    t = datetime.datetime.fromisoformat(e["t"])
+    if e["text"].startswith("switched ADR to"):
+        return EMISSAO
+    m = _DUE.match(e["text"])
+    if m and datetime.datetime.strptime(m.group(1), "%d/%m/%Y %H:%M:%S") <= t + LOGIN_SLACK:
+        return "ADR"
+    start = event_window(e) or t
+    return maybe(users_during(spans, start - EXACT_GAP, t + LOGIN_SLACK))
+
+
+def recheck_guesses(state_dir, spans, since=None):
+    """Guess the guessed names again (since `since`): a logout ADR records later, after
+    the event was written, can change who was logged in then. Returns how many changed."""
+    events = load_events(state_dir)
+    days, changed = set(), 0
+    for e in events:
+        if not is_guess(e["who"]) or event_kind(e) not in ("edit", "mode_switch"):
+            continue
+        if since and e["t"] < since.isoformat():
+            continue
+        who = guess_who(e, spans)
+        if who != e["who"]:
+            e["who"] = who
+            days.add(e["t"][:10])
+            changed += 1
+    if not days:
+        return 0
+    path = os.path.join(state_dir, EVENTS)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        for e in events:
+            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+    os.replace(path + ".tmp", path)
+    write_event_csvs(state_dir, [e for e in events if e["t"][:10] in days], rewrite=True)
+    return changed
+
+
 def edit_events(found, candidates):
     """[(table, who, text, more lines)] for the table changes of one run."""
     al = Alignments(found)
@@ -731,8 +796,13 @@ def edit_events(found, candidates):
         for action, recs in (("added", p["added"]), ("removed", p["removed"])):
             for rec in recs:
                 if _g(rec, "ID Alinhamento") not in covered:
-                    w = candidates if action == "removed" else (str(rec.get("Utilizador", "")).strip()
-                                                                or candidates)
+                    due = playlist_due(rec)
+                    if action == "removed" and due and due <= now + LOGIN_SLACK:
+                        w = "ADR"   # ADR took the slot and dropped its row
+                    elif action == "removed":
+                        w = candidates
+                    else:
+                        w = str(rec.get("Utilizador", "")).strip() or candidates
                     add((w, f"Playlist: {action} {item_text('Playlist.DB', rec)}", []))
         for old, new, d in p["changed"]:
             if (_g(new, "ID Alinhamento") in items_changed
@@ -771,7 +841,7 @@ def edit_events(found, candidates):
         for old, new, d in f["changed"]:
             if tbl == "Config.DB" and any(c == "Automatico" for c, _, _ in d):
                 auto = new.get("Automatico")
-                add((candidates, f"switched ADR to {'AUTOMATIC' if auto else 'MANUAL'} mode", []))
+                add((EMISSAO, f"switched ADR to {'AUTOMATIC' if auto else 'MANUAL'} mode", []))
                 d = [x for x in d if x[0] != "Automatico"]
                 if not d:
                     continue
@@ -1033,7 +1103,7 @@ def update_history(state_dir, found, now, prev_run, dry_run, mtimes=None, starts
         start = (starts or {}).get(tbl, prev_run)
         if start is not None and (start >= saved or saved - start <= EXACT_GAP):
             start = None
-        who_then = maybe(users_during(spans, (start or saved) - EXACT_GAP, saved))
+        who_then = maybe(users_during(spans, (start or saved) - EXACT_GAP, saved + LOGIN_SLACK))
         new.append(event(saved, saved.strftime("%H:%M:%S") if not start else _clock(start, saved),
                          who_then if w is None else w, text, more, kind=kind, table=tbl, start=start))
 
@@ -1044,10 +1114,13 @@ def update_history(state_dir, found, now, prev_run, dry_run, mtimes=None, starts
 
     os.makedirs(state_dir, exist_ok=True)
     store_events(state_dir, new)
+    rechecked = 0
+    if found.get("logins") or found.get("logouts"):   # may change who was logged in earlier
+        rechecked = recheck_guesses(state_dir, spans, now - GUESS_RECHECK)
     st["last_run"] = now.isoformat()
     st.pop("aired_through", None)
     write_json(st_path, st)
-    if new or starting or not os.path.exists(os.path.join(out_of(state_dir), HISTORY)):
+    if new or rechecked or starting or not os.path.exists(os.path.join(out_of(state_dir), HISTORY)):
         write_history(state_dir, st)
 
 
@@ -1966,6 +2039,11 @@ def main():
                    int(args.args[1]) if len(args.args) > 1 else None)
         return
     if args.command == "rebuild":
+        try:
+            spans = session_spans(read_table(os.path.join(args.data, SESSION_TABLE), "Id")[1])
+            print(f"names guessed again: {recheck_guesses(state_dir, spans)} changed")
+        except OSError as ex:
+            print(f"could not read ADR's sessions ({ex}): names left as they were")
         n, days = rebuild_outputs(state_dir)
         write_plays_txt(args.out)
         print(f"history.txt, plays.txt and {days} days of events CSVs rebuilt from {n} events")

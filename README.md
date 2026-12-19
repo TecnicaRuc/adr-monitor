@@ -136,10 +136,18 @@ written when its verdict is in:
 - A change's time is when the monitor saw it. `14:15-14:20` means it happened in that window
   (tables checked every 5 minutes, or the monitor wasn't running). Logins, logouts and failed
   files have ADR's own times.
-- A name is who ADR recorded. `Joana?` means ADR didn't record who; Joana was logged in.
-  `(nobody logged in)` usually means ADR itself; `ADR` marks what ADR did on its own.
+- A name is who ADR recorded. `Joana?` means ADR didn't record who; Joana was logged in to
+  Gestão then (or within a minute after: the PCs' clocks differ by seconds).
+  `(nobody logged in)`: ADR didn't record who, and nobody was logged in to Gestão.
+- `ADR` is ADR acting on its own: its auto-play queue, taking a scheduled slot (its playlist
+  row goes), clearing aired alignments, failed files, slots on air. **`Server`** is ADR too:
+  that's the name it writes on its hourly rebuild of the "Pub das" ad breaks, about 15 minutes
+  before each hour.
+- `Emissão`: someone at the on-air ADR in the studio, where nobody logs in (switching between
+  manual and automatic).
 - ADR leaves many sessions without a logout (crashes): one counts as ended at that user's next
-  login, and after 24 hours at most.
+  login, and after 24 hours at most while it's still open. When ADR does record the logout
+  later, the names guessed in the last 7 days are worked out again (`rebuild` does it for all).
 
 ### Programs and ad breaks on air
 
