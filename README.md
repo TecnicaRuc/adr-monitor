@@ -90,7 +90,8 @@ don't change.
 If the same song or jingle plays twice within 15 s, only the later play is logged.
 
 `slots\YYYY\MM\slots_YYYYMMDD.csv`, one row per file of each program or ad break on air,
-written when its verdict is in:
+written once it's over (a program's rows come after it ends, so they aren't always in time
+order):
 
 | Column | |
 |---|---|
@@ -100,8 +101,8 @@ written when its verdict is in:
 | `verdict` | `played`, `partly_played`, `failed`, `unclear`, `skipped`, `not_taken` (below) |
 | `taken_at`, `taken_exact` | when ADR took the slot; `no` = within a minute |
 | `file`, `main_file` | the file; `yes` for replay/program/ad files (the ones the verdict is about) |
-| `file_status` | `opened`, `opened_network`, `failed`, `not_opened`, `not_found` |
-| `opened_at` | the file's last-access time when it changed during the slot |
+| `file_status` | by the end of the slot: `opened`, `opened_network`, `failed`, `not_opened`, `not_found` |
+| `opened_at` | the file's last-access time when it changed during the slot (for some jingles before 25 Dec 2026, corrected afterwards: ADR's play stamp) |
 | `network_user`, `network_pcs` | for `opened_network`: the user, and the other PCs using the share then |
 | `failed_at` | its entry in ADR's failed-files list |
 | `decided_at` | when the monitor gave the verdict |
@@ -140,11 +141,13 @@ written when its verdict is in:
   Gestão then (or within a minute after: the PCs' clocks differ by seconds).
   `(nobody logged in)`: ADR didn't record who, and nobody was logged in to Gestão.
 - `ADR` is ADR acting on its own: its auto-play queue, taking a scheduled slot (its playlist
-  row goes), clearing aired alignments, failed files, slots on air. **`Server`** is ADR too:
+  row goes), failed files, slots on air. **`Server`** is ADR too:
   that's the name it writes on its hourly rebuild of the "Pub das" ad breaks, about 15 minutes
   before each hour.
 - `Emissão`: someone at the on-air ADR in the studio, where nobody logs in (switching between
   manual and automatic).
+- `"A_ORIGAMI 1" for Sun 2026-12-13 10:00`: when the program is next in the playlist; no date
+  if it isn't scheduled.
 - ADR leaves many sessions without a logout (crashes): one counts as ended at that user's next
   login, and after 24 hours at most while it's still open. When ADR does record the logout
   later, the names guessed in the last 7 days are worked out again (`rebuild` does it for all).

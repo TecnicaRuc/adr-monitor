@@ -587,6 +587,19 @@ class Alignments:
         self.prev = a.get("prev_rows", {})
         self.lines = self._by_alignment(current("Linha Alinhamento.DB"))
         self.prev_lines = self._by_alignment(l.get("prev_rows", {}))
+        # When each alignment airs next: its Playlist row. (Its own Data is when it was first
+        # made for: programs are reused for years without changing it.)
+        self.next = {}
+        now = datetime.datetime.now()
+        gone = (found.get("Playlist.DB") or {}).get("removed", [])
+        for recs in (current("Playlist.DB").values(), gone):   # gone: removed in this same check
+            due = {}
+            for r in recs:
+                t = playlist_due(r)
+                if t and t >= now:
+                    due.setdefault(_g(r, "ID Alinhamento"), []).append(t)
+            for aid, ts in due.items():
+                self.next.setdefault(aid, min(ts))
 
     @staticmethod
     def _by_alignment(lines):
@@ -602,11 +615,13 @@ class Alignments:
         return self.lines.get(aid) or self.prev_lines.get(aid) or []
 
     def title(self, aid, rec=None):
-        """'"A_ORIGAMI 1" for Sun 2026-12-13 10:00 (58:56)', or '#123' if unknown."""
+        """'"A_ORIGAMI 1" for Sun 2026-12-13 10:00 (58:56)', without the date if it isn't
+        in the playlist, or '#123' if unknown."""
         rec = rec or self.get(aid)
         if not rec:
             return f"alignment #{aid}"
-        when = air_time(rec)
+        own = _dt(rec, "Data", "Hora")   # right for a new alignment, before its Playlist row
+        when = self.next.get(aid) or (own if own and own >= datetime.datetime.now() else None)
         length = fmt_len(rec.get("TempoMS")) or fmt_len(rec.get("Tempo"))
         return _join(f'"{_g(rec, "Nome")}"', f"for {when:%a %Y-%m-%d %H:%M}" if when else "",
                      f"({length})" if length else "")
@@ -622,11 +637,6 @@ class Alignments:
         if u and u not in users:
             users.append(u)
         return " + ".join(users)
-
-
-def air_time(rec):
-    t = _dt(rec, "Data", "Hora")
-    return t if t and t.year >= 2000 else None   # 1899-12-30 = no date
 
 
 def item_lines(lines, n=MAX_ITEMS):
@@ -740,12 +750,8 @@ def edit_events(found, candidates):
         add((al.programmer(aid, rec) or candidates, f"programmed {al.title(aid, rec)}",
                     item_lines(al.lines_of(aid))))
     now = datetime.datetime.now()
-    for rec in a["removed"]:
-        t = air_time(rec)
-        if t and t < now:   # ADR deletes alignments once they've aired (ApagaAlinhamento)
-            add(("ADR", f"cleared aired alignment {al.title(_g(rec, 'Id'), rec)}", []))
-        else:
-            add((candidates, f"removed alignment {al.title(_g(rec, 'Id'), rec)}", []))
+    for rec in a["removed"]:   # by a person: ADR keeps aired alignments (hundreds, for years)
+        add((candidates, f"removed alignment {al.title(_g(rec, 'Id'), rec)}", []))
     for old, new, d in a["changed"]:
         aid = _g(new, "Id")
         if aid in items_changed and {c for c, _, _ in d} <= {"Tempo", "TempoMS"}:
@@ -1352,7 +1358,7 @@ class Slots:
                 s["seen"] = now.isoformat()
                 s["opens"], s["net"] = {}, {}
                 slots[key] = s
-            elif not old.get("taken"):
+            elif not old.get("taken") and not old.get("verdict"):
                 old["files"] = s["files"]   # ad breaks get rebuilt before they air
                 old["meta"] = s["meta"]
                 old["len"] = s["len"]
@@ -1404,16 +1410,27 @@ class Slots:
         for key, s in slots.items():
             if s.get("done"):
                 continue
-            main = [n for n in s["files"] if self._is_main(n)] or s["files"]
-            all_open = all(n in s["opens"] for n in main)
-            if all_open or now >= self._end(s):
+            over = now >= self._end(s)
+            if not s.get("verdict"):
+                main = [n for n in s["files"] if self._is_main(n)] or s["files"]
+                all_open = all(n in s["opens"] for n in main)
+                if not all_open and not over:
+                    continue
                 if not all_open and failed_rows is None:
                     failed_rows = self._failed_rows()
                 ev, verdict, rows = self._verdict(s, main, failed_rows or [])
                 ev["kind"] = "slot"
-                write_slot_rows(self.state_dir, rows, verdict, s, now)
                 events.append(ev)
                 self.aired += self._aired(s, rows, now)
+                s["verdict"], s["main"], s["decided"] = verdict, main, now.isoformat()
+            # The verdict can come early (its replay/ad files opened), before the slot's other
+            # files had their turn: its CSV rows wait until all have opened or it's over.
+            if over or all(n in s["opens"] for n in s["files"]):
+                if failed_rows is None:
+                    failed_rows = self._failed_rows()
+                rows = self._verdict(s, s["main"], failed_rows)[2]
+                write_slot_rows(self.state_dir, rows, s["verdict"], s,
+                                datetime.datetime.fromisoformat(s["decided"]))
                 s["done"] = now.isoformat()
         # Forget slots a day after they're done; files nobody watches.
         cut = (now - datetime.timedelta(days=1)).isoformat()
