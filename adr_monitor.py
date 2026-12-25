@@ -485,7 +485,8 @@ line each when they're over, from when ADR last opened their MP3s on the playout
   skipped ...? taken at    ADR took the slot, but none of its files was opened
   didn't air ...           ADR never took it (manual mode?) and opened none of its files
   unclear ...              its files were only opened from another PC (not the on-air ADR),
-                           which would hide ADR opening them just before
+                           which would hide ADR opening them just before; or only before the
+                           slot (e.g. when they were added to ADR)
 Songs and jingles played are in plays.txt. Programs should read the daily CSVs in
 events\\, slots\\ and plays\\ instead of these files.
 """
@@ -1171,7 +1172,9 @@ MEDIA_DIR = r"\\10.0.0.3\radio"            # = C:\RADIO on the playout PC
 PC_NAMES = {"10.0.0.3": "Emissão", "10.0.0.6": "Gestão", "10.0.0.162": "work PC"}
 SLOTS_STATE = "slots.json"                  # the slots being watched, last-access times seen
 SLOT_LEAD = datetime.timedelta(minutes=15)  # start watching a slot this long before it
-SLOT_EARLY = datetime.timedelta(minutes=10)  # an open this long before the slot counts
+SLOT_EARLY = datetime.timedelta(minutes=10)  # opens are recorded from this long before it
+SLOT_PUB_EARLY = datetime.timedelta(minutes=2)  # an ad break may start this early (the earliest
+                                             # of 203 breaks, 17-25 Dec 2026: 43 s)
 SLOT_GRACE = datetime.timedelta(minutes=20)  # after its expected end: then the verdict
 SLOT_MAX_LEN = datetime.timedelta(hours=3)
 MAIN_FOLDERS = ("auto_e_replays", "spots", "rms")   # the files a verdict is about
@@ -1262,9 +1265,10 @@ def _nearest(day_secs, around):
 
 
 class Slots:
-    def __init__(self, state_dir, media_dir=MEDIA_DIR):
+    def __init__(self, state_dir, media_dir=MEDIA_DIR, data_dir=DATA_DIR):
         self.state_dir = state_dir
         self.media_dir = media_dir
+        self.data_dir = data_dir
         self.server = "\\\\" + media_dir.lstrip("\\").split("\\")[0]
         self.path = os.path.join(state_dir, SLOTS_STATE)
         self.st = load_json(self.path) or {}
@@ -1400,34 +1404,35 @@ class Slots:
             if not mine:
                 continue
             s = max(mine, key=lambda s: s["at"])
-            if n not in s["opens"]:
-                s["opens"][n] = t.isoformat()
-                s.setdefault("opens_seen", {})[n] = now.isoformat()
-                if net and n.lower() in net:   # someone on another PC: not the on-air ADR
-                    s["net"][n] = [t.isoformat(), net[n.lower()], network_clients(self.server)]
+            via = None
+            if net and n.lower() in net:   # someone on another PC: not the on-air ADR
+                via = [t.isoformat(), net[n.lower()], network_clients(self.server)]
+            self._all_opens(s).setdefault(n, []).append([t.isoformat(), now.isoformat(), via])
         # Verdicts.
-        events = []
-        for key, s in slots.items():
-            if s.get("done"):
-                continue
+        due = []
+        for s in active:
+            main = s.get("main") or [n for n in s["files"] if self._is_main(n)] or s["files"]
+            self._pick_opens(s, main)
             over = now >= self._end(s)
+            # A program's verdict also waits until ADR has taken it.
+            ready = over or ((s["pub"] or s.get("taken"))
+                             and all(n in s["opens"] and n not in s["early"] for n in main))
+            complete = over or all(n in s["opens"] and n not in s["early"] for n in s["files"])
+            if (ready and not s.get("verdict")) or (complete and s.get("verdict")):
+                due.append((s, main, complete))
+        if due and failed_rows is None:   # before any verdict: if it can't be read, try again
+            failed_rows = self._failed_rows()
+        events = []
+        for s, main, complete in due:
             if not s.get("verdict"):
-                main = [n for n in s["files"] if self._is_main(n)] or s["files"]
-                all_open = all(n in s["opens"] for n in main)
-                if not all_open and not over:
-                    continue
-                if not all_open and failed_rows is None:
-                    failed_rows = self._failed_rows()
-                ev, verdict, rows = self._verdict(s, main, failed_rows or [])
+                ev, verdict, rows = self._verdict(s, main, failed_rows)
                 ev["kind"] = "slot"
                 events.append(ev)
                 self.aired += self._aired(s, rows, now)
                 s["verdict"], s["main"], s["decided"] = verdict, main, now.isoformat()
             # The verdict can come early (its replay/ad files opened), before the slot's other
             # files had their turn: its CSV rows wait until all have opened or it's over.
-            if over or all(n in s["opens"] for n in s["files"]):
-                if failed_rows is None:
-                    failed_rows = self._failed_rows()
+            if complete:
                 rows = self._verdict(s, s["main"], failed_rows)[2]
                 write_slot_rows(self.state_dir, rows, s["verdict"], s,
                                 datetime.datetime.fromisoformat(s["decided"]))
@@ -1441,6 +1446,37 @@ class Slots:
             del files[n]
         write_json(self.path, self.st)
         return events
+
+    @staticmethod
+    def _all_opens(s):
+        """{file: [[opened, seen at, None or [opened, user, PCs] if over the network], ...]}"""
+        if "all" not in s:   # recorded by an earlier version: only the first open
+            s["all"] = {n: [[t, (s.get("opens_seen") or {}).get(n, t), s["net"].get(n)]]
+                        for n, t in s["opens"].items()}
+        return s["all"]
+
+    def _pick_opens(self, s, main):
+        """Which open of each file counts: the first since the slot's time. A file can also be
+        opened for other reasons shortly before (e.g. when files are added to ADR): with no
+        later open, it's listed in s["early"], and doesn't count as played."""
+        since = datetime.datetime.fromisoformat(s["at"]) - (
+            SLOT_PUB_EARLY if s["pub"] else datetime.timedelta(0))
+        every = self._all_opens(s)   # before clearing: it may be built from s["opens"]
+        s["opens"], s["opens_seen"], s["net"], s["early"] = {}, {}, {}, []
+        for n, seen in every.items():
+            if n not in s["files"]:
+                continue
+            on_time = [o for o in seen if datetime.datetime.fromisoformat(o[0]) >= since]
+            o = (on_time or seen)[0]
+            s["opens"][n], s["opens_seen"][n] = o[0], o[1]
+            if o[2]:
+                s["net"][n] = o[2]
+            if not on_time:
+                s["early"].append(n)
+        # ADR loads the next item while the one before it still plays: a program's first file
+        # may open early, if the rest of the program follows.
+        if main[0] in s["early"] and any(n in s["opens"] and n not in s["early"] for n in main):
+            s["early"].remove(main[0])
 
     def _aired(self, s, rows, now):
         """Plays-CSV rows (kind rm/spot) for the slot's replay and ad files that the on-air
@@ -1460,7 +1496,8 @@ class Slots:
         return out
 
     def _failed_rows(self):
-        return list((load_state(self.state_dir, FAILED_FILES) or {}).get("rows", {}).values())
+        """ADR's failed-files list as it is now (the snapshot can be 5 minutes old)."""
+        return list(read_table(os.path.join(self.data_dir, FAILED_FILES), "*")[1].values())
 
     def _verdict(self, s, main, failed_rows):
         """(history event, verdict, CSV rows) for a slot that's over."""
@@ -1468,8 +1505,7 @@ class Slots:
         end = self._end(s)
         slot = f'"{s["name"]}"' + ("" if s["pub"] else f" ({at:%H:%M} slot)")
         opens = {n: datetime.datetime.fromisoformat(t) for n, t in s["opens"].items()}
-        net = s["net"]
-        local = {n: t for n, t in opens.items() if n not in net}
+        net, early = s["net"], s.get("early") or []
         failed = {}
         for r in failed_rows:
             t, fich = _dt(r, "Date", "Time"), os.path.basename(_g(r, "Fich"))
@@ -1477,6 +1513,8 @@ class Slots:
                 for n in s["files"]:
                     if n.lower() == fich.lower():
                         failed[n] = min(failed.get(n, t), t)
+        # ADR opens a file it then fails to play, so its failed-files list decides.
+        local = {n: t for n, t in opens.items() if n not in net and n not in early and n not in failed}
         listing = len(s["files"]) <= 3
         more, rows = [], []
         for n in s["files"]:
@@ -1486,6 +1524,8 @@ class Slots:
                               for a in (via[2] if via and len(via) > 2 else []))
             if n in failed:
                 status = "failed"
+            elif n in early:
+                status = "opened_early"
             elif n in local:
                 status = "opened"
             elif n in opens:
@@ -1500,14 +1540,15 @@ class Slots:
             if n in opens and (listing or n in main):
                 more.append(f"opened {opens[n]:%H:%M:%S}  {n}" + (
                     f"  (only over the network: {via[1]} from {named or 'another PC'}, not the on-air ADR)"
-                    if via else ""))
+                    if via else "  (before the slot, and not again)" if n in early else ""))
             elif n in main and n not in opens:
                 more.append(f"not opened        {n}" if status != "not_found" else
                             f"not found         {n}  (not on {self.media_dir})")
             if n in failed:
                 more.append(f"failed {failed[n]:%H:%M:%S}  {n}  (ADR's failed-files list)")
         main_local = [local[n] for n in main if n in local]
-        main_net = [opens[n] for n in main if n in opens and n not in local]
+        main_net = [opens[n] for n in main if n in net and n not in early and n not in failed]
+        main_early = [opens[n] for n in main if n in early and n not in failed]
         taken = datetime.datetime.fromisoformat(s["taken"]) if s.get("taken") else None
         when = None
         if taken:
@@ -1519,7 +1560,9 @@ class Slots:
         if main_local:
             t = min(main_local)
             return event(t, f"{t:%H:%M:%S}", "ADR", f"played part of {slot}: "
-                         f"{len(main_local)} of {len(main)} files opened", more), "partly_played", rows
+                         f"{len(main_local)} of {len(main)} files"
+                         + (" opened and didn't fail" if any(n in failed for n in main) else " opened"),
+                         more), "partly_played", rows
         if failed:
             t = min(failed.values())
             return event(t, f"{t:%H:%M:%S}", "ADR", f"couldn't play {slot}", more), "failed", rows
@@ -1532,6 +1575,12 @@ class Slots:
                          + (f"taken at {when}, but its" if taken else "its")
                          + " files were only seen opened from another PC, which would hide "
                            "ADR opening them", more), "unclear", rows
+        if main_early:
+            t = taken or at
+            clock = f"{t:%H:%M}" if not taken or s.get("taken_approx") else f"{t:%H:%M:%S}"
+            return event(t, clock, "ADR", f"unclear whether {slot} played: "
+                         + (f"taken at {when}, but its" if taken else "never taken, and its")
+                         + " files were only seen opened before the slot", more), "unclear", rows
         if taken:
             clock = f"{taken:%H:%M}" if s.get("taken_approx") else f"{taken:%H:%M:%S}"
             return event(taken, clock, "ADR", f"skipped {slot}? taken at {when}, "
@@ -1927,7 +1976,7 @@ def watch(data_dir, state_dir, cycle, media_dir=MEDIA_DIR):
         except (OSError, ValueError) as ex:
             mlog(state_dir, f"could not rebuild history.txt: {ex}")
     playlog = PlayLog(state_dir, data_dir)
-    slots = Slots(state_dir, media_dir)
+    slots = Slots(state_dir, media_dir, data_dir)
     p_plays, p_changes, p_slots = (Part(state_dir, n) for n in ("plays", "changes", "slots"))
     try:
         write_plays_txt(out_of(state_dir))

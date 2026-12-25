@@ -101,7 +101,7 @@ order):
 | `verdict` | `played`, `partly_played`, `failed`, `unclear`, `skipped`, `not_taken` (below) |
 | `taken_at`, `taken_exact` | when ADR took the slot; `no` = within a minute |
 | `file`, `main_file` | the file; `yes` for replay/program/ad files (the ones the verdict is about) |
-| `file_status` | by the end of the slot: `opened`, `opened_network`, `failed`, `not_opened`, `not_found` |
+| `file_status` | by the end of the slot: `opened`, `opened_early` (only before the slot), `opened_network`, `failed`, `not_opened`, `not_found` |
 | `opened_at` | the file's last-access time when it changed during the slot (for some jingles before 25 Dec 2026, corrected afterwards: ADR's play stamp) |
 | `network_user`, `network_pcs` | for `opened_network`: the user, and the other PCs using the share then |
 | `failed_at` | its entry in ADR's failed-files list |
@@ -155,18 +155,29 @@ order):
 ### Programs and ad breaks on air
 
 For each slot in the playlist, and each hourly "Pub das" break, the monitor watches when ADR
-takes it and when it opens its MP3s, and gives it one verdict when it's over (or as soon as all
-its replay and ad files have been opened):
+takes it and when it opens its MP3s, and gives it one verdict when it's over (or as soon as ADR
+has taken it and all its replay and ad files have been opened):
 
 - **played**: every replay, program or ad file (in `AUTO_E_REPLAYS`, `RMS`, `SPOTS`) was
-  opened; for a break of only jingles, every file. **partly_played**: some weren't.
-- **failed** (`couldn't play` in `history.txt`): a file is in ADR's failed-files list.
+  opened, and none is in ADR's failed-files list; for a break of only jingles, every file.
+  **partly_played**: only some were.
+- **failed** (`couldn't play` in `history.txt`): its files are in ADR's failed-files list. ADR
+  opens a file it then fails to play, so this list outranks the opening.
 - **unclear**: its files were only opened from another PC (Gestão, the work PC: someone in ADR
   or Explorer). The on-air ADR opens its files on Emissão itself, so that's not it playing; but
   a file's last-access time keeps only the latest open, so it may hide ADR opening it just
-  before.
+  before. Also when its files were only opened before the slot: that happens for other reasons
+  too, e.g. many at once around the time files are added to ADR.
 - **skipped**: ADR took the slot but opened none of its files.
 - **not_taken** (`didn't air`): ADR never took it, e.g. it was in manual mode.
+
+Only opens since the slot's time count (for ad breaks, since 2 minutes before: the earliest of
+203 started 43 seconds early). The exception is a program's first file, which ADR may load while
+the item before it still plays: it counts if the rest of the program follows.
+
+"Played" means ADR opened the file and didn't report a failure. It doesn't say how much of it
+aired, or what was on air in manual mode. Times are from Emissão's clock (8.7 seconds fast on
+25 Dec 2026), except the ones when the monitor saw something.
 
 For a file of a few seconds, its access time is in effect when it finished. Slots that aired
 while the monitor wasn't running get no verdict. 10.0.0.3 is Emissão, 10.0.0.6 Gestão,
